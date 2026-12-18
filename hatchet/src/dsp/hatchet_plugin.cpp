@@ -302,6 +302,11 @@ typedef struct {
     int         asleep;      /* not being computed: free, and nothing left ringing */
     int         quiet;       /* consecutive blocks below the sleep threshold       */
     float       prev[MOVE_FRAMES_PER_BLOCK];   /* last block, for the coupling     */
+    /* What the string is doing, for a picture of it (get_param "live_strings") */
+    float       level;       /* its output, a peak follower                        */
+    float       key_from;    /* the key it moved from (a hammer, a slide), or -1   */
+    uint64_t    key_at;      /* frame its key last moved                           */
+    int         picked;      /* it has been picked at least once                   */
 } hatchet_string_t;
 
 /* A note-on waiting for the next block, with what the protocol attached to it. */
@@ -530,6 +535,7 @@ static void fire_pick(hatchet_t *a, hatchet_string_t *st) {
         }
     }
     if (st->z_key)      *st->z_key      = (FAUSTFLOAT)st->ev_note;
+    st->key_from = -1.0f; st->key_at = st->ev_at; st->picked = 1;   /* live_strings: a pick moves nothing */
     st->pending = st->ev_vel;
     st->onset = st->ev_at;
     st->note_mute = st->ev_mute;
@@ -552,6 +558,7 @@ static void refret(hatchet_t *a, int s, int note) {
     float glide_ms = (interval <= HATCHET_HAMMER_MAX) ? 0.6f : val(a, "slide_ms");   /* ms per fret: a hammer, a slide */
     if (st->z_legato)   *st->z_legato   = 1.0f;
     if (st->z_glide_ms) *st->z_glide_ms = (FAUSTFLOAT)glide_ms;
+    if (st->z_key && *st->z_key != (FAUSTFLOAT)note) { st->key_from = (float)*st->z_key; st->key_at = a->now; }
     if (st->z_key)      *st->z_key      = (FAUSTFLOAT)note;
     st->note = note;
     if (on(a, "handpos")) move_hand(a, note - kOpen[s]);
@@ -973,6 +980,7 @@ static void *v2_create_instance(const char *module_dir, const char *json_default
         st->sustained = 0;
         st->pending = -1.0f;
         st->asleep = 1;                  /* nothing has been played on it yet */
+        st->level = 0.0f; st->key_from = -1.0f; st->key_at = 0; st->picked = 0;
         st->quiet = 0;
         for (int i = 0; i < HATCHET_RND; i++) {
             char label[16]; snprintf(label, sizeof(label), "Rnd_%d", i);
@@ -1154,6 +1162,49 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         if (a->cur_preset < 0 || a->cur_preset >= preset_count()) return snprintf(buf, buf_len, "Init");
         return snprintf(buf, buf_len, "%s", HATCHET_FACTORY[a->cur_preset].name);
     }
+    /* What the six strings are doing now, for a picture of them (Pung's
+     * screen asks this 30 times a second while it is shown): no allocation,
+     * no lock, a read of what the wrapper already holds. Which string plays a
+     * note is the wrapper's choice (choose_string), so it is said here, not
+     * guessed from the notes. {"h": the lowest fret of the hand's position
+     * (Up Neck lifts it to 5), "ls": the string picked last, "s": per string,
+     * low E first: [k, k0, kt, gm, f, l, u, b, p, m, d, t]}
+     *   k   the key it sounds (Faust's key zone), -1 before its first pick
+     *   k0  the key it moved from by a hammer, pull-off or slide, kt seconds since
+     *   gm  ms per fret of that move (0.6 a hammer, Slide Time a slide; 0 picked)
+     *   f   1 fretted and held, 2 held by the pedal, 4 a drone, 8 gate up, 16 a pick is on its way
+     *   l   its output, a peak follower       u   its last stroke was an upstroke
+     *   b   its pitch-wheel offset in semitones (bend and vibrato)
+     *   p   where it is picked: guitar.dsp's pickFrac, a fraction of the OPEN string
+     *       from the bridge, with this pick's Loose variation (Rnd_0)
+     *   m   palm mute in force 0..1      d   fret-hand mute in force 0..1
+     *   t   seconds since its last pick, -1 never (a pick on its way: f has 16)
+     * Times stop at 10 s and a level under -80 dB reads 0, so strings at rest
+     * answer the same text every time and a picture of them need not be redrawn. */
+    if (strcmp(key, "live_strings") == 0) {
+        const float sr = (float)((g_host && g_host->sample_rate > 0) ? g_host->sample_rate : MOVE_SAMPLE_RATE);
+        const float range = val(a, "pw_range"), pick01 = val(a, "pickpos") / 100.0f, loose = val(a, "loose") / 100.0f;
+        int up_neck = val(a, "position") >= 0.5f;
+        int n = snprintf(buf, buf_len, "{\"h\":%d,\"ls\":%d,\"s\":[", (up_neck && a->hand < 5) ? 5 : a->hand, a->last_string);
+        for (int s = 0; s < HATCHET_STRINGS && n < buf_len; s++) {
+            const hatchet_string_t *st = &a->s[s];
+            int played = st->picked;
+            int f = (st->nkeys > 0 && !st->sustained ? 1 : 0) | (st->sustained ? 2 : 0) | (st->drone ? 4 : 0)
+                  | (st->z_gate && *st->z_gate >= 0.5f ? 8 : 0) | (st->ev_active ? 16 : 0);
+            float rnd0 = st->z_rnd[0] ? (float)*st->z_rnd[0] : 0.0f;
+            float pick = (0.07f + (0.30f - 0.07f) * pick01) * (1.0f + 0.30f * rnd0 * loose);
+            n += snprintf(buf + n, buf_len - n, "%s[%d,%d,%.3f,%.1f,%d,%.4f,%d,%.3f,%.4f,%.2f,%.2f,%.3f]", s ? "," : "",
+                played && st->z_key ? (int)*st->z_key : -1, (int)st->key_from,
+                played ? fminf(10.0f, (float)(a->now - st->key_at) / sr) : -1.0f,
+                st->z_legato && *st->z_legato >= 0.5f && st->z_glide_ms ? (float)*st->z_glide_ms : 0.0f,
+                f, st->asleep || st->level < 1e-4f ? 0.0f : st->level, st->z_pick_up && *st->z_pick_up >= 0.5f,
+                (st->z_pitchwheel ? (float)*st->z_pitchwheel : 0.0f) * range, pick,
+                st->z_mute ? (float)*st->z_mute : 0.0f, st->z_dead ? (float)*st->z_dead : 0.0f,
+                played ? fminf(10.0f, (float)(a->now - st->onset) / sr) : -1.0f);
+        }
+        if (n < buf_len) n += snprintf(buf + n, buf_len - n, "]}");
+        return n;
+    }
     /* Strings currently fretted, out of six. */
     if (strcmp(key, "polyphony") == 0) return snprintf(buf, buf_len, "%d", held_count(a));
 
@@ -1269,6 +1320,7 @@ static void v2_render_block(void *instance, int16_t *out_lr, int frames) {
             if (st->asleep && !a->no_sleep) {
                 if (st->note < 0 && !st->ev_active && !(ring_up && drive > HATCHET_SLEEP_LEVEL)) {
                     memset(st->prev, 0, sizeof(st->prev));
+                    st->level = 0.0f;
                     continue;
                 }
                 st->asleep = 0; st->quiet = 0;
@@ -1319,6 +1371,11 @@ static void v2_render_block(void *instance, int16_t *out_lr, int frames) {
             for (int i = 0; i < n; i++) {
                 mix[i] += tmp[i]; st->prev[i] = tmp[i];
                 float v = fabsf(tmp[i]); if (v > peak) peak = v;
+            }
+            /* live_strings: held at its peaks, let go over ~50 ms */
+            {
+                float fall = st->level * expf(-(float)n / (0.05f * (float)sr));
+                st->level = peak > fall ? peak : fall;
             }
             for (int i = n; i < MOVE_FRAMES_PER_BLOCK; i++) st->prev[i] = 0.0f;
             if (st->note < 0 && peak < HATCHET_SLEEP_LEVEL && !(ring_up && drive > HATCHET_SLEEP_LEVEL)) {

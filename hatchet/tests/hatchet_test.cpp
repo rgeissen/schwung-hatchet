@@ -384,6 +384,35 @@ int main() {
           if (r < 0.01 || peak >= 32767) ok = 0; }
       check(ok, "every preset is audible on an E chord and does not clip"); }
 
+    { /* live_strings: which string plays what is the wrapper's, and it says so */
+      fresh(); char j[2048];
+      api->get_param(inst, "live_strings", j, sizeof j);
+      check(strstr(j, "[-1,-1,-1.000") == j + strlen("{\"h\":0,\"ls\":-1,\"s\":["), "live_strings: nothing played yet");
+      api->set_param(inst, "loose", "0"); api->set_param(inst, "pickpos", "40");
+      for (int i = 0; i < 6; i++) midi(0x90, E[i], 100);
+      render_ms(300);
+      int n = api->get_param(inst, "live_strings", j, sizeof j);
+      check(n > 0 && n < (int)sizeof j, "live_strings: answers in one buffer");
+      const char *p = strstr(j, "\"s\":[") + 5; bool keys = true, ring = true, pick = true;
+      for (int s = 0; s < 6; s++) {
+          float k, k0, kt, gm, l, u, b, pk, m, d, t; int f;
+          if (sscanf(p, "[%f,%f,%f,%f,%d,%f,%f,%f,%f,%f,%f,%f]", &k, &k0, &kt, &gm, &f, &l, &u, &b, &pk, &m, &d, &t) != 12) { keys = false; break; }
+          if ((int)k != E[s] || !(f & 1) || !(f & 8)) keys = false;
+          if (l < 1e-3 || t <= 0.2f || t > 0.31f) ring = false;
+          if (fabsf(pk - (0.07f + 0.23f * 0.40f)) > 1e-3) pick = false;
+          p = strchr(p, ']') + 2;
+      }
+      check(keys, "live_strings: the E chord, low E first, each string fretted and held");
+      check(ring, "live_strings: each string's level and the time since its pick");
+      check(pick, "live_strings: the pick point is guitar.dsp's (Loose 0: no variation)");
+      api->set_param(inst, "legato", "1"); for (int i = 0; i < 6; i++) midi(0x80, E[i], 0); render_ms(300);
+      midi(0x90, 57, 100); render_ms(200); midi(0x90, 59, 100); render_ms(20);   /* A3, then B3 hammered on */
+      hatchet_t *h = (hatchet_t *)inst; int s = h->last_string;
+      api->get_param(inst, "live_strings", j, sizeof j);
+      p = strstr(j, "\"s\":[") + 5; for (int i = 0; i < s; i++) p = strchr(p, ']') + 2;
+      float k, k0, kt, gm; sscanf(p, "[%f,%f,%f,%f", &k, &k0, &kt, &gm);
+      check((int)k == 59 && (int)k0 == 57 && kt < 0.05f && gm > 0.0f, "live_strings: a hammer-on says where it came from"); }
+
     /* cost: six strings, worst case, all ringing */
     fresh(); api->set_param(inst, "ring", "100"); for (int i = 0; i < 6; i++) midi(0x90, E[i], 110);
     clock_t t0 = clock(); render_ms(20000); double cpu = (double)(clock() - t0) / CLOCKS_PER_SEC;
